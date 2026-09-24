@@ -16,7 +16,7 @@ read_when:
 allowed-tools: Bash(agent-browser:*)
 ---
 
-# 港股持仓与淡仓查询技能（CCASS + DI权益披露 + SFC淡仓申报）
+# 港股持仓与淡仓查询技能（CCASS + 港股通/北向资金 + DI权益披露 + SFC淡仓申报 + 回购明细）
 
 ## 环境自检（安装后首次使用前强制执行）
 
@@ -815,7 +815,720 @@ def multi_period_trend(market_data, code=None, metric='hkd'):
 
 ---
 
-## 功能 F：每日回购报告查询（全市场 → 单只股票明细）
+## 功能 F：港股通（互联互通）持股查询
+
+### 适用场景
+
+- 查询某只股票在某日港股通（沪+深）合计持股量及占已发行股份百分比（功能 F1）
+- 对比同一股票在两个日期（或一段时期）的港股通持股变化（功能 F2）
+- 全市场筛选：找出两日之间港股通持仓变化满足阈值条件的股票（功能 F3）
+
+### 关键信息
+
+**页面 URL**：
+```
+https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=hk
+```
+
+参数 `t=hk` 表示港股通方向（南向资金，内地→港股）。另有北向对应页面（`t=sh` / `t=sz`）。
+
+**页面结构**：
+- 与 CCASS 页面同属 ASP.NET WebForms，必须用 `eval` 操作 DOM
+- 日期输入框：`#txtShareholdingDate`（格式：YYYY/MM/DD）
+- 搜索按钮：`btnSearch`，用 `__doPostBack('btnSearch','')` 触发
+- 数据表格：每行 4 列（股份代號、名稱、於中央結算系統的持股量、佔已發行股份/單位百分比）
+- 全市场约 900+ 只港股通标的，页面加载后一次性展示全部
+
+**核心区别 vs CCASS**：
+| | CCASS | 港股通 |
+|------|------|------|
+| 数据粒度 | 按参与者（券商/托管行）逐条，每只股票 400+ 行 | 按股票汇总，每只股票 1 行 |
+| 查询方式 | 必须输入股票代码 + 日期 | 默认展示全市场，无需股票代码 |
+| 数据含义 | 所有托管行的持仓分布 | 内地投资者通过港股通的合计持仓 |
+
+---
+
+### 功能 F1：港股通单日期查询
+
+#### 步骤 1：打开页面并设置日期
+
+```bash
+agent-browser open "https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=hk"
+agent-browser wait --load networkidle
+
+# 设置日期并触发搜索
+agent-browser eval "document.querySelector('#txtShareholdingDate').value='2026/07/02';__doPostBack('btnSearch','')"
+agent-browser wait --load networkidle
+```
+
+#### 步骤 2：提取指定股票数据
+
+**方式 A（只查一只股票 — 推荐）**：直接搜索目标股票代码所在行
+
+```bash
+agent-browser eval "var rows=document.querySelectorAll('table tr');var result='';for(var i=0;i<rows.length;i++){var cells=rows[i].querySelectorAll('td');if(cells.length>=4&&cells[0].innerText.trim()==='01810'){result=cells[0].innerText.trim()+'|'+cells[1].innerText.trim()+'|'+cells[2].innerText.trim()+'|'+cells[3].innerText.trim();break;}}result||'NOT_FOUND'"
+```
+
+输出格式：`1810|小米集團－Ｗ|5,156,424,593|19.99%`
+
+**方式 B（提取全市场数据 — 用于后续对比/筛选）**：分 5 批提取全部股票
+
+```bash
+# 批次 1：第 1-200 条
+agent-browser eval "var rows=document.querySelectorAll('table tr');var p=[];for(var i=0;i<rows.length;i++){var cells=rows[i].querySelectorAll('td');if(cells.length>=4&&i<200){var code=cells[0].innerText.trim();var name=cells[1].innerText.trim();var shares=cells[2].innerText.trim();var pct=cells[3].innerText.trim();if(/^\\d/.test(code))p.push(code+'|'+name+'|'+shares+'|'+pct)}}p.join('\n')"
+
+# 批次 2：第 200-399 条
+agent-browser eval "var rows=document.querySelectorAll('table tr');var p=[];for(var i=200;i<rows.length&&i<400;i++){var cells=rows[i].querySelectorAll('td');if(cells.length>=4){var code=cells[0].innerText.trim();var name=cells[1].innerText.trim();var shares=cells[2].innerText.trim();var pct=cells[3].innerText.trim();if(/^\\d/.test(code))p.push(code+'|'+name+'|'+shares+'|'+pct)}}p.join('\n')"
+
+# 继续批次 3 (400-599)、批次 4 (600-799)、批次 5 (800+)
+# 索引递增，逻辑同上
+```
+
+> **注意**：`eval` 中 `\d` 需双反斜杠转义为 `\\d`。
+
+#### 步骤 3：输出结果
+
+对于单只股票查询，输出表格：
+- 股份代號、名称、港股通持股量、占已发行股份%
+
+---
+
+### 功能 F2：港股通多日期对比
+
+#### 操作流程
+
+1. 按功能 F1 方式 A 分别查询日期 A 和日期 B 的持股数据
+2. 对比两期股数和占比变化
+
+```python
+# 在查询完两期数据后，用 Python 计算变化
+date_a = '2026/05/01'
+date_b = '2026/07/02'
+
+# data_a = "1810|小米集團－Ｗ|5,418,224,080|20.89%"
+# data_b = "1810|小米集團－Ｗ|5,156,424,593|19.99%"
+
+parts_a = data_a.strip().split('|')
+parts_b = data_b.strip().split('|')
+
+shares_a = int(parts_a[2].replace(',', ''))
+shares_b = int(parts_b[2].replace(',', ''))
+pct_a = float(parts_a[3].replace('%', ''))
+pct_b = float(parts_b[3].replace('%', ''))
+
+change_shares = shares_b - shares_a
+change_pct = round(pct_b - pct_a, 2)
+
+print(f"港股通持股变化（{date_a} → {date_b}）：")
+print(f"  持股量: {shares_a:,} → {shares_b:,}  ({change_shares:+,})")
+print(f"  占比:   {pct_a}% → {pct_b}%  ({change_pct:+.2f}pp)")
+```
+
+#### 输出规范
+
+输出简洁表格，包含：
+- 日期、持股量、占比、较上期变动（股数）、占比变动（百分点）
+
+---
+
+### 功能 F3：全市场港股通持仓变化筛选
+
+#### 适用场景
+
+- 找出港股通在某段时间内增持/减持最多的股票
+- 筛选港股通持股比例变化超过某个阈值的股票
+- 全市场扫描港股通资金流向
+
+#### 操作流程
+
+**步骤 1**：分别查询起始日期和结束日期的全市场数据
+
+按功能 F1 方式 B，分 5 批提取两个日期的全量数据。
+
+**步骤 2**：用 Python 进行交叉对比和筛选
+
+```python
+def parse_stock_connect(line):
+    """解析管道分隔的港股通数据行，返回 (code, name, shares_int, pct_float)"""
+    parts = line.strip().split('|')
+    if len(parts) < 4:
+        return None
+    code = parts[0].strip()
+    name = parts[1].strip()
+    shares = int(parts[2].replace(',', ''))
+    pct = float(parts[3].replace('%', ''))
+    return (code, name, shares, pct)
+
+def build_dict(batches):
+    """将多批数据合并为 {code: {name, shares, pct}} 字典"""
+    data = {}
+    for batch in batches:
+        if not batch:
+            continue
+        for line in batch.strip().split('\n'):
+            parsed = parse_stock_connect(line)
+            if parsed and parsed[0]:
+                code, name, shares, pct = parsed
+                data[code] = {'name': name, 'shares': shares, 'pct': pct}
+    return data
+
+def screen_changes(data_old, data_new, min_shares_change=None, min_pct_change=None, top_n=None):
+    """
+    筛选港股通持仓变化满足条件的股票。
+    
+    参数:
+      data_old, data_new: build_dict() 输出的两个日期数据
+      min_shares_change: 最小持股量变动（股数，正=增持，负=减持，取绝对值比较）
+      min_pct_change: 最小占比变动（百分点，取绝对值比较）
+      top_n: 返回变化最大的前 N 只股票（按股数变动绝对值排序）
+    
+    返回: 按变动绝对值降序排列的变化列表
+    """
+    all_codes = set(data_old.keys()) | set(data_new.keys())
+    changes = []
+    
+    for code in all_codes:
+        old = data_old.get(code, {'name': '', 'shares': 0, 'pct': 0})
+        new = data_new.get(code, {'name': '', 'shares': 0, 'pct': 0})
+        name = new['name'] or old['name']
+        
+        shares_change = new['shares'] - old['shares']
+        pct_change = round(new['pct'] - old['pct'], 2)
+        
+        direction = '↑' if shares_change > 0 else ('↓' if shares_change < 0 else '→')
+        
+        passes = True
+        if min_shares_change is not None and abs(shares_change) < min_shares_change:
+            passes = False
+        if min_pct_change is not None and abs(pct_change) < min_pct_change:
+            passes = False
+        
+        if passes:
+            changes.append({
+                'code': code,
+                'name': name,
+                'old_shares': old['shares'],
+                'new_shares': new['shares'],
+                'old_pct': old['pct'],
+                'new_pct': new['pct'],
+                'shares_change': shares_change,
+                'pct_change': pct_change,
+                'direction': direction,
+            })
+    
+    # 按股数变动绝对值降序
+    changes.sort(key=lambda x: abs(x['shares_change']), reverse=True)
+    
+    if top_n:
+        changes = changes[:top_n]
+    
+    return changes
+
+# ---------- 使用示例 ----------
+
+# 合并多批数据
+data_old = build_dict([batch1_old, batch2_old, batch3_old, batch4_old, batch5_old])
+data_new = build_dict([batch1_new, batch2_new, batch3_new, batch4_new, batch5_new])
+
+# 示例1：找出减持超过 5000 万股的股票（TOP 15）
+top_reduce = screen_changes(data_old, data_new, min_shares_change=50000000, top_n=15)
+# 只取减持的
+top_reduce = [c for c in top_reduce if c['shares_change'] < 0]
+
+# 示例2：找出占比变化超过 1 个百分点的股票
+top_pct = screen_changes(data_old, data_new, min_pct_change=1.0, top_n=20)
+
+# 示例3：找出增持最多的 10 只股票
+top_buy = screen_changes(data_old, data_new, top_n=10)
+top_buy = [c for c in top_buy if c['shares_change'] > 0]
+
+# 输出格式
+print(f"{'代码':<8} {'名称':<22} {'上期股数':>14} {'本期股数':>14} {'股数变动':>14} {'上期占比':>8} {'本期占比':>8} {'占比变动':>8}")
+print("-" * 110)
+for c in top_reduce:
+    sign = '+' if c['shares_change'] > 0 else ''
+    print(f"{c['code']:<8} {c['name']:<22} {c['old_shares']:>14,} {c['new_shares']:>14,} "
+          f"{c['direction']} {sign}{c['shares_change']:>11,} "
+          f"{c['old_pct']:>7.2f}% {c['new_pct']:>7.2f}% {sign}{c['pct_change']:>+7.2f}pp")
+```
+
+#### 输出规范
+
+筛选结果输出表格包含：
+- 排名（按变动绝对值）、代码、名称、上期股数、本期股数、股数变动、上期占比、本期占比、占比变动、方向箭头
+
+#### 性能提示
+
+- 全市场数据约 900+ 只股票，分 5 批提取（每批约 200 行），两期共 ~10 次 eval 调用
+- 每次切换日期需触发 `__doPostBack` 并等待 `networkidle`
+- 整体耗时约 1-2 分钟（视网络速度）
+
+---
+
+## 功能 G：A股通（北向資金）持股查詢
+
+### 适用场景
+
+- 查询某只A股在某季度末外资通过沪股通/深股通的持股量及占比（功能 G1）
+- 对比同一A股在两个季度末的北向资金持股变化（功能 G2）
+- 全市场筛选：找出北向资金在某季度增持/减持超过阈值的A股（功能 G3）
+
+### 关键信息
+
+**页面 URL**：
+```
+# 沪股通（北向 → 沪市A股 + 沪市ETF）
+https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=sh
+
+# 深股通（北向 → 深市A股 + 深市ETF）
+https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=sz
+```
+
+**与港股通（t=hk）的关键差异**：
+
+| 维度 | 港股通 t=hk（南向） | A股通 t=sh/t=sz（北向） |
+|------|---------------------|--------------------------|
+| 资金方向 | 内地资金 → 港股 | 外资 → A股（沪市/深市） |
+| 数据频率 | 每日更新 | ⚠️ 每季度更新（自 2024/08/19 起，每季度第五个交易日公布） |
+| 典型最新日期 | 最近交易日 | 最近季度末（如 2026/03/31） |
+| 百分比列名 | 佔已發行股份/單位百分比 | 佔於[上交/深交]所上市及交易的證券總數的百分比 |
+| 股票代码 | 港股代码 1~5 位（不补零） | CCASS内部代码，非A股实际代码（60xxxx/00xxxx/30xxxx） |
+| 数据量 | ~900 行 | t=sh ~1900 行, t=sz ~2150 行 |
+| 页面标题 H2 | 滬港通及深港通 | 滬股通 / 深股通 |
+| ETF | 含港股ETF | 含沪市ETF / 深市ETF（分别排在各自表格前列） |
+
+**季度更新机制详解**：
+
+2024年8月19日起，港交所取消北向资金每日披露，改为**每季度第五个交易日公布上季度末数据**。时间线推算：
+
+| 季度 | 数据截止日 | 首个交易日 | 第5个交易日约 | 备注 |
+|------|-----------|-----------|--------------|------|
+| Q1 | 3/31 | 4月第1个交易日 | **~4月第5个交易日** | |
+| Q2 | 6/30 | 7月第1个交易日 | **~7月第5个交易日** | |
+| Q3 | 9/30 | 10月第1个交易日 | **~10月第5个交易日** | 如遇内地国庆长假则大幅顺延（约10月中旬） |
+| Q4 | 12/31 | 次年1月第1个交易日 | **~次年1月第5个交易日** | 跨年 |
+
+> **实际操作提示**：
+> - 判断当前最新可用日期：打开 `t=sh` 或 `t=sz` 页面，检查 `#txtShareholdingDate` 的默认 value 即可（如 `2026/03/31` 代表 Q1 为最新）。
+> - 临近下个季度公布日时（如 7 月初），旧季度数据仍可用，新季度数据需等待第 5 个交易日。
+> - Q3 公布日因内地国庆长假（10/1-10/7），实际公布日通常在 10 月中旬，是全年最晚的季度公布日。
+
+**CCASS 内部代码映射规则**：
+
+在 `t=sh` 和 `t=sz` 页面中，股票代码使用的是港交所中央结算系统内部代码，**不是** A 股的实际交易代码。通过实测验证的映射规则如下：
+
+| 市场 | A股实际代码段 | CCASS内部代码模式 | 示例 |
+|------|-------------|-------------------|------|
+| **沪市** | 600xxx ~ 603xxx | `9` + 后4位 | 601398(工商銀行) → 91398 |
+| **沪市** | 688xxx（科创板） | `30` + 序号（从001起） | 688001(華興源創) → 30001 |
+| **深市** | 000xxx | `70` + 后3位 | 000538(雲南白藥) → 70538 |
+| **深市** | 002xxx | `72` + 后3位 | 002594(比亞迪) → 72594 |
+| **深市** | 003xxx | `73` + 后3位 | 003816(中國廣核) → 73816 |
+| **深市** | 300xxx（创业板） | `77` + 后3位 | 300001(特銳德) → 77001 |
+| **深市** | ETF | `31xxx` | 各ETF各有独立编码 |
+
+> **实际使用建议**：查询时通过股票**名称**识别目标股票（名称列显示完整中文名称），无需手动计算CCASS内部代码。对于编程式批量映射，可以建立完整的代码对照表。
+
+**页面结构**：
+- 与 CCASS / 港股通 页面同属 ASP.NET WebForms，必须用 `eval` 操作 DOM
+- 日期输入框：`#txtShareholdingDate`（格式：YYYY/MM/DD）
+- 搜索按钮：`btnSearch`，用 `__doPostBack('btnSearch','')` 触发
+- 数据表格：每行 4 列（股份代號、名稱、於中央結算系統的持股量、佔於[上交/深交]所上市及交易的證券總數的百分比）
+- `t=sh` 全市场约 1907 只标的（含科创板 + 沪市 ETF）
+- `t=sz` 全市场约 2150 只标的（含主板 + 中小板 + 创业板 + 深市 ETF）
+
+---
+
+### 功能 G1：A股通单日期查询
+
+#### 步骤 1：打开页面并设置日期
+
+```bash
+# 沪股通（上海A股）
+agent-browser open "https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=sh"
+agent-browser wait --load networkidle
+
+# 设置日期并触发搜索（格式与 t=hk 完全一致）
+agent-browser eval "document.querySelector('#txtShareholdingDate').value='2026/03/31';__doPostBack('btnSearch','')"
+agent-browser wait --load networkidle
+```
+
+```bash
+# 深股通（深圳A股）
+agent-browser open "https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=sz"
+agent-browser wait --load networkidle
+
+agent-browser eval "document.querySelector('#txtShareholdingDate').value='2026/03/31';__doPostBack('btnSearch','')"
+agent-browser wait --load networkidle
+```
+
+#### 步骤 2：提取指定股票数据
+
+**方式 A（按名称搜索单只股票 — 推荐）**：由于代码是CCASS内部码，按名称匹配：
+
+```bash
+# 示例：在 t=sh 中查找"工商銀行"（601398）
+agent-browser eval "var rows=document.querySelectorAll('table tr');var result='';for(var i=0;i<rows.length;i++){var cells=rows[i].querySelectorAll('td');if(cells.length>=4&&cells[1].innerText.trim().indexOf('工商銀行')>=0){result=cells[0].innerText.trim()+'|'+cells[1].innerText.trim()+'|'+cells[2].innerText.trim()+'|'+cells[3].innerText.trim();break;}}result||'NOT_FOUND'"
+```
+
+输出格式：`91398|工商銀行|1,513,077,034|0.56%`
+
+**方式 B（提取全市场数据 — 用于后续对比/筛选）**：分 7 批提取全部股票（每批 ~300 行）：
+
+```bash
+# t=sh: ~1907 行，分 7 批
+# 批次 1：第 1-300 条
+agent-browser eval "var rows=document.querySelectorAll('table tr');var p=[];for(var i=0;i<rows.length&&p.length<300;i++){var cells=rows[i].querySelectorAll('td');if(cells.length>=4){var code=cells[0].innerText.trim();var name=cells[1].innerText.trim();var shares=cells[2].innerText.trim();var pct=cells[3].innerText.trim();if(/^\\d/.test(code))p.push(code+'|'+name+'|'+shares+'|'+pct)}}p.join('\n')"
+
+# 批次 2：第 301-600 条
+agent-browser eval "var rows=document.querySelectorAll('table tr');var p=[];var idx=0;for(var i=0;i<rows.length&&p.length<300;i++){var cells=rows[i].querySelectorAll('td');if(cells.length>=4){var code=cells[0].innerText.trim();if(/^\\d/.test(code)){idx++;if(idx>300)p.push(code+'|'+cells[1].innerText.trim()+'|'+cells[2].innerText.trim()+'|'+cells[3].innerText.trim())}}}p.join('\n')"
+
+# 批次 3：第 601-900 条
+# 批次 4：第 901-1200 条
+# 批次 5：第 1201-1500 条
+# 批次 6：第 1501-1800 条
+# 批次 7：第 1801+ 条（余数）
+# 索引递增，逻辑同上，仅调整 idx>N 的 N 值
+```
+
+> **t=sz 同理**：~2150 行，分 8 批（每批 ~300 行），逻辑完全一致。
+
+> **注意**：`eval` 中 `\d` 需双反斜杠转义为 `\\d`。
+
+#### 步骤 3：输出结果
+
+对于单只股票查询，输出表格：
+- CCASS内部代码、名称、外资持股量、占交易所上市证券总数%
+
+---
+
+### 功能 G2：A股通多日期/多季度对比
+
+#### 操作流程
+
+1. 按功能 G1 方式 A 分别查询两期（如 Q4 2025 → Q1 2026）的持股数据
+2. 对比两期股数和占比变化
+
+```python
+# 在查询完两期数据后，用 Python 计算变化
+date_a = '2025/12/31'  # Q4 2025 季度末
+date_b = '2026/03/31'  # Q1 2026 季度末
+
+# data_a = "91398|工商銀行|1,512,000,000|0.56%"
+# data_b = "91398|工商銀行|1,513,077,034|0.56%"
+
+parts_a = data_a.strip().split('|')
+parts_b = data_b.strip().split('|')
+
+shares_a = int(parts_a[2].replace(',', ''))
+shares_b = int(parts_b[2].replace(',', ''))
+pct_a = float(parts_a[3].replace('%', ''))
+pct_b = float(parts_b[3].replace('%', ''))
+
+change_shares = shares_b - shares_a
+change_pct = round(pct_b - pct_a, 2)
+
+print(f"北向资金持股变化（{date_a} → {date_b}）：")
+print(f"  名称:    {parts_a[1]}")
+print(f"  持股量:  {shares_a:,} → {shares_b:,}  ({change_shares:+,})")
+print(f"  占比:    {pct_a}% → {pct_b}%  ({change_pct:+.2f}pp)")
+```
+
+#### 输出规范
+
+输出简洁表格，包含：
+- 日期、代码、名称、持股量、占比、较上期变动（股数）、占比变动（百分点）
+
+---
+
+### 功能 G3：全市场A股通持仓变化筛选
+
+#### 适用场景
+
+- 找出北向资金在某季度增持/减持最多的A股
+- 筛选外资持股比例变化超过某个阈值的A股
+- 全市场扫描北向资金流向
+
+#### 操作流程
+
+**步骤 1**：分别查询两期的全市场数据
+
+按功能 G1 方式 B，分批提取 t=sh 和/或 t=sz 的两个日期的全量数据。
+
+**步骤 2**：用 Python 进行交叉对比和筛选
+
+`build_dict()` 和 `screen_changes()` 函数与功能 F3 中港股通的函数完全一致，可直接复用。
+
+```python
+# ---------- 使用示例 ----------
+
+# t=sh 数据（沪股通）
+data_sh_old = build_dict([sh_batch1_old, sh_batch2_old, ..., sh_batch7_old])
+data_sh_new = build_dict([sh_batch1_new, sh_batch2_new, ..., sh_batch7_new])
+
+# t=sz 数据（深股通）
+data_sz_old = build_dict([sz_batch1_old, sz_batch2_old, ..., sz_batch8_old])
+data_sz_new = build_dict([sz_batch1_new, sz_batch2_new, ..., sz_batch8_new])
+
+# 示例1：沪股通减持超过 1000 万股的股票（TOP 10）
+top_sh_reduce = screen_changes(data_sh_old, data_sh_new, min_shares_change=10000000, top_n=10)
+top_sh_reduce = [c for c in top_sh_reduce if c['shares_change'] < 0]
+
+# 示例2：深股通占比变化超过 1 个百分点的股票
+top_sz_pct = screen_changes(data_sz_old, data_sz_new, min_pct_change=1.0, top_n=20)
+
+# 示例3：合并沪深两市场，找出北向增持最多的 15 只A股
+all_old = {**data_sh_old, **data_sz_old}
+all_new = {**data_sh_new, **data_sz_new}
+top_buy = screen_changes(all_old, all_new, top_n=15)
+top_buy = [c for c in top_buy if c['shares_change'] > 0]
+
+# 输出格式
+print(f"{'代码':<8} {'名称':<22} {'上期股数':>14} {'本期股数':>14} {'股数变动':>14} {'上期占比':>8} {'本期占比':>8} {'占比变动':>8}")
+print("-" * 110)
+for c in top_buy:
+    sign = '+' if c['shares_change'] > 0 else ''
+    print(f"{c['code']:<8} {c['name']:<22} {c['old_shares']:>14,} {c['new_shares']:>14,} "
+          f"{c['direction']} {sign}{c['shares_change']:>11,} "
+          f"{c['old_pct']:>7.2f}% {c['new_pct']:>7.2f}% {sign}{c['pct_change']:>+7.2f}pp")
+```
+
+#### 输出规范
+
+筛选结果输出表格包含：
+- 排名（按变动绝对值）、代码、名称、上期股数、本期股数、股数变动、上期占比、本期占比、占比变动、方向箭头
+
+#### 性能提示
+
+- `t=sh` 全市场约 1907 行，分 7 批提取（每批 ~300 行）
+- `t=sz` 全市场约 2150 行，分 8 批提取（每批 ~300 行）
+- 两期合计 ~30 次 eval 调用（沪深各 15 批）
+- 每次切换日期需触发 `__doPostBack` 并等待 `networkidle`
+- 整体耗时约 3-5 分钟（视网络速度）
+- 建议按需选择单市场（sh 或 sz），减少等待时间
+
+---
+
+
+
+### 一、好仓（Long Position）变动代码
+
+| 代码 | 含义 |
+|------|------|
+| **100系 — 首次取得须具报权益** | |
+| `1001(L)` | 买入股份（首次取得） |
+| `1002(L)` | 获给予股份（首次取得） |
+| `1003(L)` | 成为股本衍生工具持有人（首次取得，需选子类） |
+| `10031(L)` | 有权购入相关股份 |
+| `10032(L)` | 有责任购入相关股份 |
+| `10033(L)` | 股价高于某水平时，有权向另一人收取款项 |
+| `10034(L)` | 股价低于某水平时，有责任向另一人支付款项 |
+| `10035(L)` | 以上10031~10034的组合 |
+| `1004(L)` | 取得股份保证权益（首次取得） |
+| `1005(L)` | 继承股份（首次取得） |
+| `1006(L)` | 成为持股信托受益人（首次取得） |
+| `1007(L)` | 以合资格借出人身份执行保证权利（首次取得） |
+| `1009(L)` | 互换相同相关股份文书并订立协议（首次取得） |
+| `1010(L)` | 先旧后新配售中以承配人身份获配（首次取得） |
+| `1011(L)` | 先旧后新配售后获发行新股份（首次取得） |
+| `1012(L)` | 成为一致行动集团成员或成员增持（首次取得） |
+| `1013(L)` | 其他事件（须在补充资料说明，首次取得） |
+| **110系 — 好仓百分比上升** | |
+| `1101(L)` | 买入股份 |
+| `1102(L)` | 获给予股份 |
+| `1103(L)` | 成为股本衍生工具持有人（需选子类） |
+| `11031(L)` | 有权购入相关股份 |
+| `11032(L)` | 有责任购入相关股份 |
+| `11033(L)` | 股价高于某水平时有权收取款项 |
+| `11034(L)` | 股价低于某水平时有责任支付款项 |
+| `11035(L)` | 以上11031~11034的组合 |
+| `1104(L)` | 取得股份保证权益 |
+| `1105(L)` | 继承股份 |
+| `1106(L)` | 成为持股信托受益人 |
+| `1107(L)` | 以合资格借出人身份执行保证权利 |
+| `1109(L)` | 互换相同相关股份文书并订立协议 |
+| `1110(L)` | 先旧后新配售中以承配人身份获配 |
+| `1111(L)` | 先旧后新配售后获发行新股份 |
+| `1112(L)` | 成为一致行动集团成员或成员增持 |
+| `1113(L)` | 其他事件（须在补充资料说明） |
+| **120系 — 好仓百分比下降** | |
+| `1201(L)` | 完成出售股份 |
+| `1202(L)` | 将股份馈赠他人 |
+| `1203(L)` | 交付衍生工具下须交付的股份或款项 |
+| `1204(L)` | 衍生工具未行使便已到期或被注销（需选子类） |
+| `12041(L)` | 有权购入的衍生工具到期/注销 |
+| `12042(L)` | 有责任购入的衍生工具到期/注销 |
+| `12043(L)` | 股价高时有权收款的衍生工具到期/注销 |
+| `12044(L)` | 股价低时有责任付款的衍生工具到期/注销 |
+| `12045(L)` | 以上12041~12044的组合到期/注销 |
+| `1205(L)` | 不再持有股份保证权益 |
+| `1206(L)` | 未接纳或已出售供股权利 |
+| `1208(L)` | 互换相同相关股份文书并订立协议（持仓减少） |
+| `1209(L)` | 先旧后新配售中向承配人配售股份 |
+| `1210(L)` | 先旧后新配售中新股份已发行 |
+| `1211(L)` | 退出一致行动集团或成员处置股份 |
+| `1213(L)` | 其他事件（须在补充资料说明，持仓减少） |
+| **130系 — 好仓性质改变** | |
+| `1301(L)` | 股份已交付，且先前未就购入作出披露 |
+| `1302(L)` | 已订立出售协议，但无须在4个交易日内交付 |
+| `1303(L)` | 已行使衍生工具下购买股份的权利 |
+| `1304(L)` | 衍生工具下的购买权利已针对申报人行使 |
+| `1305(L)` | 已向非合资格借出人提供股份保证 |
+| `1306(L)` | 向非合资格借出人提供的保证已解除 |
+| `1307(L)` | 执行保证权益步骤（申报人非合资格借出人） |
+| `1308(L)` | 已针对申报人执行保证权益步骤 |
+| `1309(L)` | 遗嘱受益人，遗嘱执行人已将股份转移 |
+| `1310(L)` | 信托受益人，受托人已将股份转移 |
+| `1311(L)` | 已向同意借入股份的人交付股份 |
+| `1312(L)` | 借出的股份已交还 |
+| **`1313(L)`** | **已根据证券借贷协议借出股份 ★常用** |
+| **`1314(L)`** | **已收回证券借贷协议下的股份 ★常用** |
+| `1315(L)` | 已就继续持有的股份作出信托声明 |
+| `1316(L)` | 其他事件（须在补充资料说明，性质改变） |
+
+### 二、淡仓（Short Position）变动代码
+
+| 代码 | 含义 |
+|------|------|
+| **140系 — 首次持有1%以上淡仓或淡仓百分比上升** | |
+| `1401(S)` | 成为股本衍生工具持有人（需选子类） |
+| `14011(S)` | 有权要求另一人交出相关股份 |
+| `14012(S)` | 有责任交付相关股份 |
+| `14013(S)` | 股价低于某水平时有权收取款项 |
+| `14014(S)` | 股价高于某水平时有责任支付款项 |
+| `14015(S)` | 以上14011~14014的组合 |
+| **`1402(S)`** | **已根据证券借贷协议借入股份 ★常用** |
+| `1403(S)` | 其他事件（须在补充资料说明） |
+| **150系 — 淡仓百分比下降** | |
+| `1501(S)` | 衍生工具未行使便已到期或被注销（需选子类） |
+| `15011(S)` | 有权要求交出股份的衍生工具到期/注销 |
+| `15012(S)` | 有责任交付股份的衍生工具到期/注销 |
+| `15013(S)` | 股价低时有权收款的衍生工具到期/注销 |
+| `15014(S)` | 股价高时有责任付款的衍生工具到期/注销 |
+| `15015(S)` | 以上15011~15014的组合到期/注销 |
+| **`1502(S)`** | **已交还证券借贷协议下的借入股份 ★常用** |
+| `1503(S)` | 其他事件（须在补充资料说明，淡仓减少） |
+
+### 三、核准借出代理人（Approved Lending Agent）代码
+
+| 代码 | 含义 |
+|------|------|
+| `1601(P)` | 核准借出代理人自行通知（好仓百分比变化） |
+| `16011(P)` | 可供借出股份中好仓百分比被视为上升 |
+| `16012(P)` | 可供借出股份中好仓百分比被视为下降 |
+| `1602(P)` | 控制核准借出代理人的人作出通知 |
+| `16021(P)` | 代理人可供借出股份中好仓百分比被视为上升 |
+| `16022(P)` | 代理人可供借出股份中好仓百分比被视为下降 |
+
+### 四、杂项代码
+
+| 代码 | 含义 |
+|------|------|
+| `1701` | 法团上市，或某类股份上市 |
+| `1702` | 为移除旧资料而存档（须在补充资料注明） |
+| `1703` | 因披露界线改变而存档 |
+| `1704` | 不再持有须具报权益而存档 |
+| `1710` | 自愿披露（须在补充资料说明） |
+| `1711` | 其他（须在补充资料说明） |
+
+### 五、申报人地位代码
+
+| 代码 | 含义 |
+|------|------|
+| `2101` | 实益拥有人 |
+| `2102` | 投资经理 |
+| `2103` | 与另一人共同持有权益 |
+| `2104` | 代理人 |
+| `2105` | 包销商 |
+| `2106` | 持有股份保证权益的人 |
+| `2201` | 所控制法团的权益 |
+| `2301` | 受托人 |
+| `2302` | 保管人（获豁免保管人权益除外） |
+| `2303` | 存放人 |
+| `2304` | 遗嘱执行人或遗产管理人 |
+| `2305` | 信托受益人（酌情权益除外） |
+| `2306` | 代名人（被动受托人除外） |
+| `2307` | 可影响受托人酌情权的信托成立人 |
+| `2401` | 一致行动人士（买入协议一方） |
+| `2402` | 提供贷款或保证以买入股份的人 |
+| `2501` | 其他（须在补充资料说明） |
+| `2502` | 核准借出代理人 |
+
+### 六、代码说明字典（Python 用）
+
+```python
+DI_CODE_DESC = {
+    # 好仓首次取得（100系）
+    '1001(L)': '买入股份（首次取得）',
+    '1002(L)': '获给予股份（首次取得）',
+    '1004(L)': '取得股份保证权益（首次取得）',
+    '1005(L)': '继承股份（首次取得）',
+    '1006(L)': '成为持股信托受益人（首次取得）',
+    '1007(L)': '执行合资格借出人保证权利（首次取得）',
+    '1010(L)': '先旧后新配售承配人获配（首次取得）',
+    '1011(L)': '先旧后新配售后获发行新股（首次取得）',
+    '1012(L)': '成为一致行动集团成员（首次取得）',
+    '1013(L)': '其他事件（首次取得）',
+    # 好仓上升（110系）
+    '1101(L)': '买入股份',
+    '1102(L)': '获给予股份',
+    '1104(L)': '取得股份保证权益',
+    '1105(L)': '继承股份',
+    '1106(L)': '成为持股信托受益人',
+    '1107(L)': '执行合资格借出人保证权利',
+    '1110(L)': '先旧后新配售承配人获配',
+    '1111(L)': '先旧后新配售后获发行新股',
+    '1112(L)': '成为一致行动集团成员或成员增持',
+    '1113(L)': '其他事件（持仓上升）',
+    # 好仓下降（120系）
+    '1201(L)': '完成出售股份',
+    '1202(L)': '将股份馈赠他人',
+    '1203(L)': '交付衍生工具下须交付的股份或款项',
+    '1205(L)': '不再持有股份保证权益',
+    '1206(L)': '未接纳或已出售供股权利',
+    '1209(L)': '先旧后新配售中向承配人配售股份',
+    '1210(L)': '先旧后新配售中新股份已发行',
+    '1211(L)': '退出一致行动集团或成员处置股份',
+    '1213(L)': '其他事件（持仓下降）',
+    # 好仓性质改变（130系）
+    '1301(L)': '股份已交付（先前未披露购入）',
+    '1302(L)': '已订立出售协议（无须4日内交付）',
+    '1303(L)': '已行使衍生工具购买权利',
+    '1304(L)': '衍生工具购买权利已针对申报人行使',
+    '1305(L)': '已向非合资格借出人提供股份保证',
+    '1306(L)': '向非合资格借出人的股份保证已解除',
+    '1311(L)': '已向借入方交付股份',
+    '1312(L)': '借出的股份已交还',
+    '1313(L)': '已根据证券借贷协议借出股份',
+    '1314(L)': '已收回证券借贷协议下的股份',
+    '1315(L)': '已就持有股份作出信托声明',
+    '1316(L)': '其他事件（性质改变）',
+    # 淡仓上升（140系）
+    '1401(S)': '成为股本衍生工具持有人（淡仓增加）',
+    '1402(S)': '已根据证券借贷协议借入股份',
+    '1403(S)': '其他事件（淡仓增加）',
+    # 淡仓下降（150系）
+    '1501(S)': '衍生工具未行使便到期或注销（淡仓减少）',
+    '1502(S)': '已交还证券借贷协议下的借入股份',
+    '1503(S)': '其他事件（淡仓减少）',
+    # 核准借出代理人（160系）
+    '16011(P)': '核准借出代理人：可借出股份好仓百分比上升',
+    '16012(P)': '核准借出代理人：可借出股份好仓百分比下降',
+    '16021(P)': '控制方：代理人可借出股份好仓百分比上升',
+    '16022(P)': '控制方：代理人可借出股份好仓百分比下降',
+    # 杂项（170系）
+    '1701': '法团或某类股份上市',
+    '1702': '移除旧资料存档',
+    '1703': '因披露界线改变存档',
+    '1704': '不再持有须具报权益存档',
+    '1710': '自愿披露',
+    '1711': '其他',
+}
+```
+
+---
+
+## 功能 H：每日回购报告查询（全市场 → 单只股票明细）
 
 > 2026-09 实战验证（小米集团 01810 全年回购统计）。数据源为**港交所披露易 Share Repurchases Reports**——回购的法定一手数据源，所有第三方（富途/东财/新闻）的回购数据都是它的转手版。
 
@@ -855,6 +1568,7 @@ python scripts/buyback_report.py --code 01810 --from 2026-01-01 --to 2026-09-24 
 ### 快速参考：2026-09 实测样本（小米集团 01810）
 
 1-9 月共 102 天回购、4.02 亿股、123.66 亿港元，区间 21.34-39.32；Q2 越跌越买（6 月低点 21.34 当月回购 7,593 万股）、Q3 缩量。
+
 
 ## 附录：DI 披露代码完整对照表
 
@@ -1143,6 +1857,71 @@ DI_CODE_DESC = {
 5. 分析淡仓变化是否与股价走势相关
 ```
 
+### 示例6：港股通查询 — 单股票多日期对比
+
+```
+用户请求：查询小米集团（01810）2026/05/01 到 2026/07/01 港股通持股变化
+
+执行步骤：
+1. 打开 mutualmarket_c.aspx?t=hk
+2. eval 设置日期 2026/05/01，__doPostBack 搜索，eval 提取 1810 行
+3. eval 设置日期 2026/07/01，__doPostBack 搜索，eval 提取 1810 行
+4. 计算两期股数、占比变化
+5. 输出：日期、持股量、占比、变动量、变动百分点
+```
+
+### 示例7：港股通全市场筛选 — 找出减持最多的股票
+
+```
+用户请求：找出港股通 5 月到 7 月减持超过 1 亿股的股票
+
+执行步骤：
+1. 查询 2026/05/01 全市场数据（分 5 批提取）
+2. 查询 2026/07/01 全市场数据（分 5 批提取）
+3. 用 screen_changes() 交叉对比，min_shares_change=100000000
+4. 筛选 shares_change < 0（减持方向）
+5. 按减持量降序输出 TOP N 表格
+```
+
+### 示例8：A股通查询 — 单股票季度对比
+
+```
+用户请求：查询贵州茅台 Q4 2025 到 Q1 2026 北向资金持股变化
+
+执行步骤：
+1. 打开 mutualmarket_c.aspx?t=sh（沪股通）
+2. eval 设置日期 2025/12/31，__doPostBack 搜索，eval 按名称搜索"貴州茅台"
+3. eval 设置日期 2026/03/31，__doPostBack 搜索，eval 按名称搜索"貴州茅台"
+4. 计算两期股数、占比变化
+5. 输出：日期、代码、名称、持股量、占比、变动量、变动百分点
+```
+
+### 示例9：A股通全市场筛选 — 北向资金大幅增持
+
+```
+用户请求：找出 Q1 2026 北向资金通过沪股通增持超过 5000 万股的A股
+
+执行步骤：
+1. 查询 2025/12/31 t=sh 全市场数据（分 7 批提取）
+2. 查询 2026/03/31 t=sh 全市场数据（分 7 批提取）
+3. 用 screen_changes() 交叉对比，min_shares_change=50000000
+4. 筛选 shares_change > 0（增持方向）
+5. 按增持量降序输出 TOP N 表格
+```
+
+### 示例10：A股通沪深合并 — 全市场北向资金流向
+
+```
+用户请求：查询 Q1 2026 北向资金在沪深两市增持最多的 20 只A股
+
+执行步骤：
+1. 分别查询 t=sh 和 t=sz 的 2025/12/31 全市场数据（共 15 批）
+2. 分别查询 t=sh 和 t=sz 的 2026/03/31 全市场数据（共 15 批）
+3. 合并沪深两市场数据，用 screen_changes() 交叉对比
+4. 筛选 shares_change > 0，取前 20
+5. 按增持量降序输出，标注每只股票属于沪市还是深市
+```
+
 ---
 
 ## 注意事项
@@ -1158,30 +1937,51 @@ DI_CODE_DESC = {
 6. **CCASS 查询范围**：过去 12 个月内任意工作日（免费在线），超过 12 个月需书面申请
 7. **沪深股通**：CCASS 系统不显示北向资金持股
 
+### 港股通相关
+8. **港股通页面操作**：同属 ASP.NET WebForms，`#txtShareholdingDate` 日期控件 + `__doPostBack('btnSearch','')` 触发搜索，与 CCASS 操作模式一致
+9. **默认全市场展示**：无需输入股票代码，页面加载后展示所有港股通标的（约 900+ 只），可通过 eval 遍历行筛选目标股票
+10. **数据格式**：每只股票 1 行 4 列（代码、名称、持股量、占比），远少于 CCASS 参与者行数
+11. **全量提取分批**：全市场提取时分 5 批（每批约 200 行），eval 中正则 `\\d` 需双反斜杠转义
+12. **方向参数**：URL 中 `t=hk` 为港股通（南向），另有 `t=sh`（沪股通）和 `t=sz`（深股通）可查询北向资金
+13. **港股通 vs CCASS 数据关系**：CCASS 中的港股通参与者（B01901/B01902 等）持股合计应与港股通页面数据一致，但 CCASS 按券商分列、港股通页面汇总计算
+14. **北向资金**：如需查询外资通过沪股通/深股通持有 A 股数据，使用 `?t=sh` 或 `?t=sz`（当前技能以港股通为主）
+
+### A股通（北向资金）相关
+15. **数据更新频率**：⚠️ 自 2024/08/19 起，北向资金由每日改为**每季度第五个交易日公布上季度末数据**。可用最新日期一般为最近季度末（如 2026/03/31）。Q3 数据受内地国庆长假影响公布大幅延后（约 10 月中旬）。判断最新可用日期：打开页面检查 `#txtShareholdingDate` 的默认 value 即可
+16. **代码体系**：页面显示的「股份代號」是港交所中央结算系统内部代码，NOT A股实际交易代码。**查询单只股票时通过名称列匹配**，而非代码
+17. **代码映射规律**：沪市 600xxx→9+后4位；沪市科创板 688xxx→30+序号；深市 000xxx→70+后3位；深市 002xxx→72+后3位；深市 300xxx（创业板）→77+后3位；ETF→31xxx
+18. **百分比分母不同**：港股通分母是「已发行总股份」；A股通分母是「在交易所上市及交易的证券总数」，可能不包含公司行动后的最新变化，仅供参考
+19. **数据量更大**：`t=sh` ~1907 行（分 7 批，每批 ~300 行），`t=sz` ~2150 行（分 8 批，每批 ~300 行）。建议按需只查单个市场，批量全查耗时约 3-5 分钟
+20. **按名称搜索的局限性**：同名可能匹配到多个结果（如不同ETF名称相似），建议先做全量提取再用精确匹配
+21. **沪深数据分离**：沪股通和深股通是两个独立的查询页面，数据不互通。需要沪深合并分析时，分别提取后合并
+
 ### DI 相关
-8. **DI 系统分页**：NSAllFormList.aspx 的分页必须通过 URL `&pg=N` 参数跳转，click 页码链接无效
-9. **DI 系统 Session 限制**：URL 中的 `sid` 参数绑定时间段，同一 session 内切换查询日期会返回空数据。跨段查询必须先 `agent-browser close`，等待 10 秒后重新 `open`
-10. **数据去重**：分段查询时相邻段的边界日期可能有重复记录，合并时需 `drop_duplicates()`
-11. **日期格式**：DI 系统 URL 中日期格式为 `DD/MM/YYYY`
-12. **DI 系统默认语言**：URL 中 `lang=ZH&g_lang=zh-HK` 为中文界面
-13. **DI「所有披露權益通知」导航**：优先用 eval 提取链接 href + `agent-browser open` 直接跳转，ASP.NET click 可能不触发
-14. **代码后缀含义**：`(L)` = 好仓/多仓，`(S)` = 淡仓/空仓，`(P)` = 借贷池/核准借出代理人
-15. **130系代码特殊性**：130系是"性质改变"，持仓总量未必变化
+22. **DI 系统分页**：NSAllFormList.aspx 的分页必须通过 URL `&pg=N` 参数跳转，click 页码链接无效
+23. **DI 系统 Session 限制**：URL 中的 `sid` 参数绑定时间段，同一 session 内切换查询日期会返回空数据。跨段查询必须先 `agent-browser close`，等待 10 秒后重新 `open`
+24. **数据去重**：分段查询时相邻段的边界日期可能有重复记录，合并时需 `drop_duplicates()`
+25. **日期格式**：DI 系统 URL 中日期格式为 `DD/MM/YYYY`
+26. **DI 系统默认语言**：URL 中 `lang=ZH&g_lang=zh-HK` 为中文界面
+27. **DI「所有披露權益通知」导航**：优先用 eval 提取链接 href + `agent-browser open` 直接跳转，ASP.NET click 可能不触发
+28. **代码后缀含义**：`(L)` = 好仓/多仓，`(S)` = 淡仓/空仓，`(P)` = 借贷池/核准借出代理人
+29. **130系代码特殊性**：130系是"性质改变"，持仓总量未必变化
 
 ### SFC 淡仓相关
-16. **数据更新频率**：SFC 淡仓数据**每周五**发布（通常），可通过列表页确认最新可用日期
-17. **无需浏览器**：SFC CSV 可直接通过 curl 下载，不需要 agent-browser
-18. **数据字段**：每行含 Date、Stock Code、Stock Name、Short Positions (Shares)、Short Positions (HK$) 共 5 列
-19. **日期格式**：CSV 内日期为 `DD/MM/YYYY`，文件路径日期为 `YYYYMMDD`
-20. **空值处理**：部分股票淡仓为 0（被纳入指定股份但无法被做空或无人做空），对比分析时需注意除零
-21. **人民币柜台**：CSV 末尾有以 `8xxxx` 开头的股票代码，为人民币交易柜台，淡仓量通常极小
-22. **数据量**：每期约 1200 条记录，其中约 750 条有非零淡仓
-23. **代码格式**：SFC CSV 中的 Stock Code 为不补零格式（如 `700` 而非 `00700`），与 westock-data / 其他数据源对接时需补齐为 5 位（`.zfill(5)`）
-24. ⚠️ **输出强制要求**：股票名称**必须显示中文名**（使用内置 `SFC_CN_NAMES` 映射表，未知代码回退英文名）；所有 SFC 对比结果表格**必须包含淡仓股份数列**（本期股份数、上期股份数、股份变动），不可仅有市值列
+30. **数据更新频率**：SFC 淡仓数据**每周五**发布（通常），可通过列表页确认最新可用日期
+31. **无需浏览器**：SFC CSV 可直接通过 curl 下载，不需要 agent-browser
+32. **数据字段**：每行含 Date、Stock Code、Stock Name、Short Positions (Shares)、Short Positions (HK$) 共 5 列
+33. **日期格式**：CSV 内日期为 `DD/MM/YYYY`，文件路径日期为 `YYYYMMDD`
+34. **空值处理**：部分股票淡仓为 0（被纳入指定股份但无法被做空或无人做空），对比分析时需注意除零
+35. **人民币柜台**：CSV 末尾有以 `8xxxx` 开头的股票代码，为人民币交易柜台，淡仓量通常极小
+36. **数据量**：每期约 1200 条记录，其中约 750 条有非零淡仓
+37. **代码格式**：SFC CSV 中的 Stock Code 为不补零格式（如 `700` 而非 `00700`），与 westock-data / 其他数据源对接时需补齐为 5 位（`.zfill(5)`）
+38. ⚠️ **输出强制要求**：股票名称**必须显示中文名**（使用内置 `SFC_CN_NAMES` 映射表，未知代码回退英文名）；所有 SFC 对比结果表格**必须包含淡仓股份数列**（本期股份数、上期股份数、股份变动），不可仅有市值列
 
 ## 参考资源
 
 - **CCASS 提取详细流程**：见 [references/ccass_extraction.md](references/ccass_extraction.md)
+- **港股通/互联互通查询页（南向）**：https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=hk
+- **A股通/互联互通查询页（北向·沪）**：https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=sh
+- **A股通/互联互通查询页（北向·深）**：https://www3.hkexnews.hk/sdw/search/mutualmarket_c.aspx?t=sz
 - **对比分析脚本**：`python scripts/ccass_compare.py <csv1> <csv2> --top N`
 - **DI 披露代码完整对照表**：见下方附录
 
@@ -1191,4 +1991,21 @@ DI_CODE_DESC = {
 
 （以下由 AI 在实际调用中自动积累，请不要手动删除）
 
+### 港股通 mutualmarket_c.aspx
+
+- **日期输入框 ID**：`#txtShareholdingDate`（id 选择器），而非 CCASS 页面的 `input[name="txtShareholdingDate"]`（name 选择器）。两个页面字段名相同但选择方式略有差异，直接用 `document.querySelector('#txtShareholdingDate')` 更可靠。
+- **无需输入股票代码**：页面默认加载全市场所有港股通标的，省去了 CCASS 必须输入代码的步骤，查询单只股票直接遍历表格行即可。
+- **数据量适中**：全市场 ~900 行，分 5 批（每批 ~200 行）即可完整提取，无需像 CCASS 那样分 4 批提取 400+ 参与者。
+- **eval 中正则转义**：在 agent-browser eval 的字符串参数中，`\d` 需写为 `\\d`（双反斜杠），否则 JS 端接收到的会是字面 `\d` 而非正则字符类。
+
+### A股通（北向资金）mutualmarket_c.aspx?t=sh / t=sz
+
+- **页面标题**：`t=sh` 和 `t=sz` 共用页面标题「滬股通及深股通持股紀錄按日查詢」，通过 H2 区分：`t=sh` 为「滬股通」，`t=sz` 为「深股通」。
+- **数据频率**：⚠️ 自 2024/08/19 起北向资金改为季度披露。当前最新可用日期为最近季度末（2026/03/31）。尝试设置其他日期（如 2026/06/30）可能返回空数据或默认日期数据。
+- **操作完全复用**：`#txtShareholdingDate` + `__doPostBack('btnSearch','')` 与港股通完全一致。日期格式、eval 提取逻辑、管道分隔格式全部相同。唯一差异是数据量和百分比列名。
+- **CCASS 内部代码**：页面显示的代码（如 91398、70538）不是 A 股实际交易代码。查询单只股票时**按名称匹配**，不要按代码搜索（实际代码无法直接查询到）。
+- **名称搜索注意事项**：使用 `indexOf()` 做模糊匹配时，注意部分 ETF 和股票名称可能包含相同的公司名（如「芯片ETF」和「芯片股份」），精确匹配时可使用 `===` 全等比较。
+- **数据量差异**：`t=sh` ~1907 行、`t=sz` ~2150 行，分别需要 7/8 批提取（每批 ~300 行）。比港股通（~900 行/5 批）多了不少，耗时也更长。
+- **页面加载默认日期**：打开页面后默认显示最新可用季度末日期，无需手动设置（除非要查询特定历史季度）。检查 `#txtShareholdingDate` 的 value 即可确认当前日期。
+- **ETF 排列**：`t=sz` 页面中 ETF 排在表格最前面（约前 50 行），股票数据在 ETF 之后。`t=sh` 同样 ETF 在前。如需分离 ETF 和个股，可在提取后按代码前缀过滤（`t=sh`: 30xxx 为 科创板/ETF 混合，需要名称判断；`t=sz`: 31xxx 为 ETF）。
 
